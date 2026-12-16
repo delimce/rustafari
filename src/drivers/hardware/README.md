@@ -69,7 +69,7 @@ The module provides the following hardware information:
 - **Storage**: Disk size and available space
 - **Network**: MAC address, local IP, external IP
 - **System**: Hostname, manufacturer, product name, manufacturing date
-- **Device**: Serial number
+- **Device**: Motherboard/main logic board serial number (not the system serial or a generated machine ID)
 - **Power**: Battery information (if available)
 
 ## Usage
@@ -109,18 +109,20 @@ let hostname = get_host_name();
 - **Serial Number Decoding**: Decodes Apple's manufacturing date from device serial numbers
 - **System Profiler Integration**: Uses `system_profiler` for detailed hardware information
 - **IORegistry Access**: Fallback to `ioreg` for hardware details
+- **Board Serial**: Reads `MLB` or `board-serial-number` from the IODeviceTree registry. Returns an explicit unavailable status when firmware does not expose it; no system-serial substitution.
 
 ### Linux Features
 
 - **DMI Support**: Reads hardware information from `/sys/class/dmi/id/` files
 - **Multiple Fallbacks**: Uses various sources for hardware information (DMI, /proc, dmidecode)
 - **Date Parsing**: Attempts to extract manufacturing dates from BIOS information and serial numbers
+- **Board Serial Permissions**: Reads `/sys/class/dmi/id/board_serial` first. On permission denied, interactive runs ask for consent before executing only `sudo dmidecode -s baseboard-serial-number`. Requires `sudo` and `dmidecode`; authentication is handled by `sudo`, not Rustafari. Declining or running without a terminal returns `Unavailable (permission denied)`. Do not run the entire application as root.
 
 ## Error Handling
 
 The module uses graceful error handling with fallbacks:
 
-- Returns "Unknown" for unavailable information
+- Returns "Unknown" for unavailable information, except board serial lookup, which reports an explicit `Unavailable (...)` reason
 - Provides multiple detection methods with fallbacks
 - Handles missing system tools gracefully
 
@@ -182,7 +184,6 @@ The module uses the following external crates:
 - `mac_address` - MAC address detection
 - `local-ip-address` - Local IP detection
 - `cache-size` - CPU cache information
-- `mid` - Device identification
 - `reqwest` - External IP detection
 
 ## Testing

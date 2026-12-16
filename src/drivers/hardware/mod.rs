@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod base;
+mod serial;
 pub mod traits;
 
 #[cfg(target_os = "macos")]

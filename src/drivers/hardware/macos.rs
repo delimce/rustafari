@@ -1,4 +1,5 @@
 use super::base::{BaseHardware, PlatformSpecificHardware};
+use super::serial::ioreg_serial;
 use super::traits::{constants::UNKNOWN_VALUE, HardwareProvider};
 use battery::units::{Energy, Ratio};
 use std::process::Command;
@@ -69,24 +70,18 @@ impl HardwareProvider for MacOSHardware {
 
 impl PlatformSpecificHardware for MacOSHardware {
     fn device_serial() -> String {
-        // First try system_profiler
-        if let Some(serial) = Self::get_serial_from_system_profiler() {
-            return serial;
-        }
-
-        // Fallback to ioreg
-        if let Some(serial) = Self::get_serial_from_ioreg() {
-            return serial;
-        }
-
-        // Last resort: use mid crate
-        match mid::data("mySecretKey") {
-            Ok(serials) => serials
-                .result
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| UNKNOWN_VALUE.to_string()),
-            Err(_) => UNKNOWN_VALUE.to_string(),
+        // MLB is the main logic board serial, not IOPlatformSerialNumber.
+        // Some Macs do not publish a board serial through IORegistry.
+        match Command::new("ioreg")
+            .args(["-l", "-p", "IODeviceTree"])
+            .output()
+        {
+            Ok(output) if output.status.success() => ioreg_serial(
+                &String::from_utf8_lossy(&output.stdout),
+                &["MLB", "board-serial-number"],
+            )
+            .unwrap_or_else(|| "Unavailable (board serial not exposed)".into()),
+            _ => "Unavailable (cannot read board serial)".into(),
         }
     }
 
@@ -132,21 +127,12 @@ impl MacOSHardware {
             .args(&["-c", "IOPlatformExpertDevice", "-d", "2"])
             .output()
             .ok()
+            .filter(|output| output.status.success())
             .and_then(|output| {
-                let output_str = String::from_utf8_lossy(&output.stdout);
-                for line in output_str.lines() {
-                    if line.contains("IOPlatformSerialNumber") {
-                        if let Some(start) = line.find("\"") {
-                            if let Some(end) = line[start + 1..].find("\"") {
-                                let serial = &line[start + 1..start + 1 + end];
-                                if !serial.is_empty() {
-                                    return Some(serial.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                None
+                ioreg_serial(
+                    &String::from_utf8_lossy(&output.stdout),
+                    &["IOPlatformSerialNumber"],
+                )
             })
     }
 

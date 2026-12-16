@@ -1,8 +1,10 @@
 use super::base::{BaseHardware, PlatformSpecificHardware};
+use super::serial::clean_serial;
 use super::traits::{constants::UNKNOWN_VALUE, HardwareProvider};
 use battery::units::{Energy, Ratio};
 use std::fs;
-use std::process::Command;
+use std::io::{self, IsTerminal, Write};
+use std::process::{Command, Stdio};
 
 pub struct LinuxHardware;
 
@@ -70,24 +72,10 @@ impl HardwareProvider for LinuxHardware {
 
 impl PlatformSpecificHardware for LinuxHardware {
     fn device_serial() -> String {
-        // Try various methods to get device serial on Linux
-        if let Some(serial) = Self::get_serial_from_dmi() {
-            return serial;
-        }
-
-        if let Some(serial) = Self::get_serial_from_proc() {
-            return serial;
-        }
-
-        // Last resort: use mid crate
-        match mid::data("mySecretKey") {
-            Ok(serials) => serials
-                .result
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| UNKNOWN_VALUE.to_string()),
-            Err(_) => UNKNOWN_VALUE.to_string(),
-        }
+        Self::resolve_board_serial(
+            fs::read_to_string("/sys/class/dmi/id/board_serial"),
+            Self::request_privileged_board_serial,
+        )
     }
 
     fn manufactured_date() -> String {
@@ -104,44 +92,54 @@ impl PlatformSpecificHardware for LinuxHardware {
 }
 
 impl LinuxHardware {
-    /// Get device serial number from DMI information
-    fn get_serial_from_dmi() -> Option<String> {
-        let dmi_paths = [
-            "/sys/class/dmi/id/product_serial",
-            "/sys/class/dmi/id/board_serial",
-            "/sys/class/dmi/id/chassis_serial",
-        ];
-
-        for path in &dmi_paths {
-            if let Some(serial) = Self::read_dmi_file(path) {
-                if !serial.is_empty()
-                    && serial != "Not Specified"
-                    && serial != "To be filled by O.E.M."
-                {
-                    return Some(serial);
-                }
+    fn resolve_board_serial(
+        result: io::Result<String>,
+        privileged_lookup: impl FnOnce() -> String,
+    ) -> String {
+        match result {
+            Ok(value) => clean_serial(&value)
+                .unwrap_or_else(|| "Unavailable (board serial not provided)".into()),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => privileged_lookup(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                "Unavailable (board serial not exposed)".into()
             }
+            Err(_) => "Unavailable (cannot read board serial)".into(),
         }
-        None
     }
 
-    /// Get device serial number from /proc/cpuinfo (fallback)
-    fn get_serial_from_proc() -> Option<String> {
-        fs::read_to_string("/proc/cpuinfo")
-            .ok()
-            .and_then(|content| {
-                for line in content.lines() {
-                    if line.starts_with("Serial") {
-                        if let Some(serial) = line.split(':').nth(1) {
-                            let serial = serial.trim();
-                            if !serial.is_empty() && serial != "0000000000000000" {
-                                return Some(serial.to_string());
-                            }
-                        }
-                    }
-                }
-                None
-            })
+    /// Ask for consent before elevating only the board-serial command.
+    fn request_privileged_board_serial() -> String {
+        let denied = "Unavailable (permission denied)";
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return denied.into();
+        }
+        eprint!("Read motherboard serial using sudo dmidecode -s baseboard-serial-number? [y/N] ");
+        if io::stderr().flush().is_err() {
+            return denied.into();
+        }
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err()
+            || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        {
+            return denied.into();
+        }
+        // sudo owns authentication. Never capture or handle the password.
+        match Command::new("sudo")
+            .args(["--", "dmidecode", "-s", "baseboard-serial-number"])
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                clean_serial(&String::from_utf8_lossy(&output.stdout))
+                    .unwrap_or_else(|| "Unavailable (board serial not provided)".into())
+            }
+            Ok(_) => {
+                "Unavailable (sudo lookup failed; check permissions and dmidecode installation)"
+                    .into()
+            }
+            Err(_) => "Unavailable (cannot run sudo; install sudo and dmidecode)".into(),
+        }
     }
 
     /// Get manufacturing date from various Linux sources
@@ -285,5 +283,54 @@ impl LinuxHardware {
             .ok()
             .map(|content| content.trim().to_string())
             .filter(|content| !content.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_board_serial_without_elevation() {
+        assert_eq!(
+            LinuxHardware::resolve_board_serial(Ok(" BOARD-TEST\n".into()), || {
+                panic!("readable board serial must not request sudo")
+            }),
+            "BOARD-TEST"
+        );
+    }
+
+    #[test]
+    fn requests_privileged_lookup_only_for_permission_denied() {
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            LinuxHardware::resolve_board_serial(Err(error), || "BOARD-TEST".into()),
+            "BOARD-TEST"
+        );
+    }
+
+    #[test]
+    fn preserves_permission_denied_when_consent_is_declined() {
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            LinuxHardware::resolve_board_serial(Err(error), || {
+                "Unavailable (permission denied)".into()
+            }),
+            "Unavailable (permission denied)"
+        );
+    }
+
+    #[test]
+    fn unavailable_board_serial_does_not_request_elevation() {
+        for result in [
+            Ok("To be filled by O.E.M.".into()),
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+            Err(io::Error::from(io::ErrorKind::InvalidData)),
+        ] {
+            let value = LinuxHardware::resolve_board_serial(result, || {
+                panic!("only permission denied may request sudo")
+            });
+            assert!(value.starts_with("Unavailable ("));
+        }
     }
 }
