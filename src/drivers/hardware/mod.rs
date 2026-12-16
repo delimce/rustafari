@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod base;
+pub mod battery_info;
 mod serial;
 pub mod traits;
 
@@ -168,6 +169,10 @@ pub fn _get_mem_free() -> u64 {
 
 pub fn get_manufactured_date() -> String {
     Hardware::manufactured_date()
+}
+
+pub fn get_bios_date() -> Option<String> {
+    <PlatformHardware as base::PlatformSpecificHardware>::bios_date()
 }
 
 pub fn get_system_manufacturer() -> String {

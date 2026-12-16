@@ -68,6 +68,23 @@ impl HardwareProvider for MacOSHardware {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manufacture_date_does_not_guess_from_serial() {
+        assert_eq!(
+            <MacOSHardware as PlatformSpecificHardware>::manufactured_date(),
+            "Unavailable (no verified device manufacture date source)"
+        );
+        assert_eq!(
+            <MacOSHardware as PlatformSpecificHardware>::bios_date(),
+            None
+        );
+    }
+}
+
 impl PlatformSpecificHardware for MacOSHardware {
     fn device_serial() -> String {
         // MLB is the main logic board serial, not IOPlatformSerialNumber.
@@ -86,7 +103,8 @@ impl PlatformSpecificHardware for MacOSHardware {
     }
 
     fn manufactured_date() -> String {
-        Self::get_manufactured_date().unwrap_or_else(|| UNKNOWN_VALUE.to_string())
+        // Serial formats are not a verified device manufacturing-date source.
+        "Unavailable (no verified device manufacture date source)".into()
     }
 
     fn system_manufacturer() -> String {
@@ -134,94 +152,6 @@ impl MacOSHardware {
                     &["IOPlatformSerialNumber"],
                 )
             })
-    }
-
-    /// Get manufacturing date from Apple serial number
-    fn get_manufactured_date() -> Option<String> {
-        // Get serial number and decode manufacturing date
-        let serial =
-            Self::get_serial_from_system_profiler().or_else(|| Self::get_serial_from_ioreg())?;
-
-        Self::decode_apple_serial_date(&serial)
-    }
-
-    /// Decode manufacturing date from Apple serial number
-    fn decode_apple_serial_date(serial: &str) -> Option<String> {
-        if serial.len() != 10 && serial.len() != 12 {
-            return None;
-        }
-
-        // Modern Apple serials: C07F10GTQ6NY
-        // Position 3 (F) = year, Position 4 (1) = week in half-year
-        let year_char = serial.chars().nth(3)?;
-        let week_char = serial.chars().nth(4)?;
-
-        // Apple's year encoding (position 3): cycles every few years
-        let (base_year, half) = match year_char {
-            'C' => (2010, 1),
-            'D' => (2010, 2),
-            'F' => (2011, 1),
-            'G' => (2011, 2),
-            'H' => (2012, 1),
-            'J' => (2012, 2),
-            'K' => (2013, 1),
-            'L' => (2013, 2),
-            'M' => (2014, 1),
-            'N' => (2014, 2),
-            'P' => (2015, 1),
-            'Q' => (2015, 2),
-            'R' => (2016, 1),
-            'S' => (2016, 2),
-            'T' => (2017, 1),
-            'V' => (2017, 2),
-            'W' => (2018, 1),
-            'X' => (2018, 2),
-            'Y' => (2019, 1),
-            'Z' => (2019, 2),
-            _ => return None,
-        };
-
-        // Check if this could be a newer cycle (after 2019, F would be 2020)
-        let year = if year_char == 'F' && serial.starts_with("C07") {
-            // Based on M1 Mac mini release (late 2020), this F is likely 2020
-            2020
-        } else {
-            base_year
-        };
-
-        // Decode week from position 4
-        let week_num = match week_char {
-            '1'..='9' => week_char as u32 - '0' as u32,
-            'A'..='Z' => 10 + (week_char as u32 - 'A' as u32),
-            _ => return None,
-        };
-
-        // Calculate approximate month
-        let month = if half == 1 {
-            // First half of year
-            match week_num {
-                1..=4 => "Jan",
-                5..=8 => "Feb",
-                9..=13 => "Mar",
-                14..=17 => "Apr",
-                18..=22 => "May",
-                23..=26 => "Jun",
-                _ => "H1",
-            }
-        } else {
-            // Second half of year
-            match week_num {
-                1..=4 => "Jul",
-                5..=8 => "Aug",
-                9..=13 => "Sep",
-                14..=17 => "Oct",
-                18..=22 => "Nov",
-                23..=26 => "Dec",
-                _ => "H2",
-            }
-        };
-
-        Some(format!("{} {}", month, year))
     }
 
     /// Get system product name using system_profiler or sysctl

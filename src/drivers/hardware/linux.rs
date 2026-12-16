@@ -79,7 +79,13 @@ impl PlatformSpecificHardware for LinuxHardware {
     }
 
     fn manufactured_date() -> String {
-        Self::get_manufactured_date().unwrap_or_else(|| UNKNOWN_VALUE.to_string())
+        // DMI BIOS dates and arbitrary serial digits cannot date device assembly.
+        "Unavailable (no verified device manufacture date source)".into()
+    }
+
+    fn bios_date() -> Option<String> {
+        Self::read_dmi_file("/sys/class/dmi/id/bios_date")
+            .filter(|value| super::serial::clean_serial(value).is_some())
     }
 
     fn system_manufacturer() -> String {
@@ -142,129 +148,6 @@ impl LinuxHardware {
         }
     }
 
-    /// Get manufacturing date from various Linux sources
-    fn get_manufactured_date() -> Option<String> {
-        // Try BIOS date first
-        if let Some(date) = Self::read_dmi_file("/sys/class/dmi/id/bios_date") {
-            if !date.is_empty() && date != "Not Specified" {
-                return Some(Self::format_bios_date(&date));
-            }
-        }
-
-        // Try chassis/board serial which sometimes contains date info
-        let serial_paths = [
-            "/sys/class/dmi/id/chassis_serial",
-            "/sys/class/dmi/id/board_serial",
-        ];
-
-        for path in &serial_paths {
-            if let Some(serial) = Self::read_dmi_file(path) {
-                if let Some(date) = Self::extract_date_from_serial(&serial) {
-                    return Some(date);
-                }
-            }
-        }
-
-        // Try dmidecode as last resort (requires root)
-        Self::get_date_from_dmidecode()
-    }
-
-    /// Format BIOS date to more readable format
-    fn format_bios_date(bios_date: &str) -> String {
-        // BIOS dates are usually in MM/DD/YYYY or DD/MM/YYYY format
-        if let Some(formatted) = Self::parse_date_format(bios_date) {
-            return formatted;
-        }
-        bios_date.to_string()
-    }
-
-    /// Try to parse and format date strings
-    fn parse_date_format(date_str: &str) -> Option<String> {
-        // Handle MM/DD/YYYY format
-        let parts: Vec<&str> = date_str.split('/').collect();
-        if parts.len() == 3 {
-            if let (Ok(month), Ok(_day), Ok(year)) = (
-                parts[0].parse::<u32>(),
-                parts[1].parse::<u32>(),
-                parts[2].parse::<u32>(),
-            ) {
-                if year >= 1000 && month >= 1 && month <= 12 {
-                    let month_name = match month {
-                        1 => "Jan",
-                        2 => "Feb",
-                        3 => "Mar",
-                        4 => "Apr",
-                        5 => "May",
-                        6 => "Jun",
-                        7 => "Jul",
-                        8 => "Aug",
-                        9 => "Sep",
-                        10 => "Oct",
-                        11 => "Nov",
-                        12 => "Dec",
-                        _ => return None,
-                    };
-
-                    return Some(format!("{} {}", month_name, year));
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Try to extract manufacturing date from serial numbers
-    fn extract_date_from_serial(serial: &str) -> Option<String> {
-        // Some manufacturers encode date in serial numbers
-        // This is a simplified implementation - real-world would need
-        // manufacturer-specific decoding
-
-        // Look for 4-digit year patterns (20XX)
-        for i in 0..serial.len().saturating_sub(3) {
-            let substring = &serial[i..i + 4];
-            if let Ok(year) = substring.parse::<u32>() {
-                if year >= 2000 && year <= 2030 {
-                    return Some(year.to_string());
-                }
-            }
-        }
-
-        // Look for 2-digit year patterns (1X for 201X)
-        for i in 0..serial.len().saturating_sub(1) {
-            let substring = &serial[i..i + 2];
-            if let Ok(year_suffix) = substring.parse::<u32>() {
-                if year_suffix >= 10 && year_suffix <= 30 {
-                    return Some(format!("{}", 2000 + year_suffix));
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Try to get manufacturing date using dmidecode (requires root)
-    fn get_date_from_dmidecode() -> Option<String> {
-        Command::new("dmidecode")
-            .args(&["-t", "system"])
-            .output()
-            .ok()
-            .and_then(|output| {
-                let output_str = String::from_utf8_lossy(&output.stdout);
-                for line in output_str.lines() {
-                    let line = line.trim();
-                    if line.starts_with("Serial Number:") || line.starts_with("Version:") {
-                        if let Some(value) = line.split(':').nth(1) {
-                            let value = value.trim();
-                            if let Some(date) = Self::extract_date_from_serial(value) {
-                                return Some(date);
-                            }
-                        }
-                    }
-                }
-                None
-            })
-    }
-
     /// Get system manufacturer from DMI
     fn get_system_manufacturer() -> Option<String> {
         Self::read_dmi_file("/sys/class/dmi/id/sys_vendor")
@@ -289,6 +172,14 @@ impl LinuxHardware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manufacture_date_does_not_guess_from_bios_or_serial() {
+        assert_eq!(
+            <LinuxHardware as PlatformSpecificHardware>::manufactured_date(),
+            "Unavailable (no verified device manufacture date source)"
+        );
+    }
 
     #[test]
     fn uses_board_serial_without_elevation() {

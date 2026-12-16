@@ -106,7 +106,7 @@ let hostname = get_host_name();
 
 ### macOS Features
 
-- **Serial Number Decoding**: Decodes Apple's manufacturing date from device serial numbers
+- **Manufacturing Date**: Reports unavailable rather than guessing from Apple serial numbers
 - **System Profiler Integration**: Uses `system_profiler` for detailed hardware information
 - **IORegistry Access**: Fallback to `ioreg` for hardware details
 - **Board Serial**: Reads `MLB` or `board-serial-number` from the IODeviceTree registry. Returns an explicit unavailable status when firmware does not expose it; no system-serial substitution.
@@ -115,10 +115,12 @@ let hostname = get_host_name();
 
 - **DMI Support**: Reads hardware information from `/sys/class/dmi/id/` files
 - **Multiple Fallbacks**: Uses various sources for hardware information (DMI, /proc, dmidecode)
-- **Date Parsing**: Attempts to extract manufacturing dates from BIOS information and serial numbers
+- **Dates**: BIOS release date is displayed separately, not as the device manufacture date. Device manufacture date reports unavailable without a verified source; serial-number guesses are not used.
 - **Board Serial Permissions**: Reads `/sys/class/dmi/id/board_serial` first. On permission denied, interactive runs ask for consent before executing only `sudo dmidecode -s baseboard-serial-number`. Requires `sudo` and `dmidecode`; authentication is handled by `sudo`, not Rustafari. Declining or running without a terminal returns `Unavailable (permission denied)`. Do not run the entire application as root.
 
 ## Error Handling
+
+Battery output lists each detected battery's capacity health and cycle count when available. Health is full-charge capacity divided by design capacity, capped at 100%; it is not remaining service lifetime. Invalid/missing capacities report unavailable. Read failures are distinguished from no battery detected. No generic good/bad judgment is inferred from capacity alone.
 
 The module uses graceful error handling with fallbacks:
 
