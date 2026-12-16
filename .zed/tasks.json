@@ -1,0 +1,46 @@
+[
+    {
+        "label": "compile",
+        "command": "cargo build",
+        "save": "all",
+        "reveal": "always"
+    },
+    {
+        "label": "compile optimized",
+        "command": "cargo build --release",
+        "save": "all",
+        "reveal": "always"
+    },
+    {
+        "label": "run",
+        "command": "cargo run",
+        "save": "all",
+        "reveal": "always"
+    },
+    {
+        "label": "run checked",
+        "command": "cargo fmt --check && cargo check && cargo clippy -- -D warnings && cargo test && cargo run",
+        "save": "all",
+        "reveal": "always"
+    },
+    {
+        "label": "make",
+        "command": "if [ -f Makefile ] || [ -f makefile ]; then make; else cargo build; fi",
+        "save": "all",
+        "reveal": "always",
+        "hide": "on_success"
+    },
+    {
+        "label": "tests",
+        "command": "cargo test",
+        "save": "all",
+        "reveal": "always"
+    },
+    {
+        "label": "update rust",
+        "command": "rustup update",
+        "save": "none",
+        "reveal": "always",
+        "hide": "on_success"
+    }
+]

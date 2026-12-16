@@ -1,8 +1,10 @@
 use super::base::{BaseHardware, PlatformSpecificHardware};
+use super::serial::clean_serial;
 use super::traits::{constants::UNKNOWN_VALUE, HardwareProvider};
 use battery::units::{Energy, Ratio};
 use std::fs;
-use std::process::Command;
+use std::io::{self, IsTerminal, Write};
+use std::process::{Command, Stdio};
 
 pub struct LinuxHardware;
 
@@ -70,28 +72,20 @@ impl HardwareProvider for LinuxHardware {
 
 impl PlatformSpecificHardware for LinuxHardware {
     fn device_serial() -> String {
-        // Try various methods to get device serial on Linux
-        if let Some(serial) = Self::get_serial_from_dmi() {
-            return serial;
-        }
-
-        if let Some(serial) = Self::get_serial_from_proc() {
-            return serial;
-        }
-
-        // Last resort: use mid crate
-        match mid::data("mySecretKey") {
-            Ok(serials) => serials
-                .result
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| UNKNOWN_VALUE.to_string()),
-            Err(_) => UNKNOWN_VALUE.to_string(),
-        }
+        Self::resolve_board_serial(
+            fs::read_to_string("/sys/class/dmi/id/board_serial"),
+            Self::request_privileged_board_serial,
+        )
     }
 
     fn manufactured_date() -> String {
-        Self::get_manufactured_date().unwrap_or_else(|| UNKNOWN_VALUE.to_string())
+        // DMI BIOS dates and arbitrary serial digits cannot date device assembly.
+        "Unavailable (no verified device manufacture date source)".into()
+    }
+
+    fn bios_date() -> Option<String> {
+        Self::read_dmi_file("/sys/class/dmi/id/bios_date")
+            .filter(|value| super::serial::clean_serial(value).is_some())
     }
 
     fn system_manufacturer() -> String {
@@ -104,167 +98,54 @@ impl PlatformSpecificHardware for LinuxHardware {
 }
 
 impl LinuxHardware {
-    /// Get device serial number from DMI information
-    fn get_serial_from_dmi() -> Option<String> {
-        let dmi_paths = [
-            "/sys/class/dmi/id/product_serial",
-            "/sys/class/dmi/id/board_serial",
-            "/sys/class/dmi/id/chassis_serial",
-        ];
-
-        for path in &dmi_paths {
-            if let Some(serial) = Self::read_dmi_file(path) {
-                if !serial.is_empty()
-                    && serial != "Not Specified"
-                    && serial != "To be filled by O.E.M."
-                {
-                    return Some(serial);
-                }
+    fn resolve_board_serial(
+        result: io::Result<String>,
+        privileged_lookup: impl FnOnce() -> String,
+    ) -> String {
+        match result {
+            Ok(value) => clean_serial(&value)
+                .unwrap_or_else(|| "Unavailable (board serial not provided)".into()),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => privileged_lookup(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                "Unavailable (board serial not exposed)".into()
             }
+            Err(_) => "Unavailable (cannot read board serial)".into(),
         }
-        None
     }
 
-    /// Get device serial number from /proc/cpuinfo (fallback)
-    fn get_serial_from_proc() -> Option<String> {
-        fs::read_to_string("/proc/cpuinfo")
-            .ok()
-            .and_then(|content| {
-                for line in content.lines() {
-                    if line.starts_with("Serial") {
-                        if let Some(serial) = line.split(':').nth(1) {
-                            let serial = serial.trim();
-                            if !serial.is_empty() && serial != "0000000000000000" {
-                                return Some(serial.to_string());
-                            }
-                        }
-                    }
-                }
-                None
-            })
-    }
-
-    /// Get manufacturing date from various Linux sources
-    fn get_manufactured_date() -> Option<String> {
-        // Try BIOS date first
-        if let Some(date) = Self::read_dmi_file("/sys/class/dmi/id/bios_date") {
-            if !date.is_empty() && date != "Not Specified" {
-                return Some(Self::format_bios_date(&date));
-            }
+    /// Ask for consent before elevating only the board-serial command.
+    fn request_privileged_board_serial() -> String {
+        let denied = "Unavailable (permission denied)";
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return denied.into();
         }
-
-        // Try chassis/board serial which sometimes contains date info
-        let serial_paths = [
-            "/sys/class/dmi/id/chassis_serial",
-            "/sys/class/dmi/id/board_serial",
-        ];
-
-        for path in &serial_paths {
-            if let Some(serial) = Self::read_dmi_file(path) {
-                if let Some(date) = Self::extract_date_from_serial(&serial) {
-                    return Some(date);
-                }
-            }
+        eprint!("Read motherboard serial using sudo dmidecode -s baseboard-serial-number? [y/N] ");
+        if io::stderr().flush().is_err() {
+            return denied.into();
         }
-
-        // Try dmidecode as last resort (requires root)
-        Self::get_date_from_dmidecode()
-    }
-
-    /// Format BIOS date to more readable format
-    fn format_bios_date(bios_date: &str) -> String {
-        // BIOS dates are usually in MM/DD/YYYY or DD/MM/YYYY format
-        if let Some(formatted) = Self::parse_date_format(bios_date) {
-            return formatted;
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err()
+            || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        {
+            return denied.into();
         }
-        bios_date.to_string()
-    }
-
-    /// Try to parse and format date strings
-    fn parse_date_format(date_str: &str) -> Option<String> {
-        // Handle MM/DD/YYYY format
-        let parts: Vec<&str> = date_str.split('/').collect();
-        if parts.len() == 3 {
-            if let (Ok(month), Ok(_day), Ok(year)) = (
-                parts[0].parse::<u32>(),
-                parts[1].parse::<u32>(),
-                parts[2].parse::<u32>(),
-            ) {
-                if year >= 1000 && month >= 1 && month <= 12 {
-                    let month_name = match month {
-                        1 => "Jan",
-                        2 => "Feb",
-                        3 => "Mar",
-                        4 => "Apr",
-                        5 => "May",
-                        6 => "Jun",
-                        7 => "Jul",
-                        8 => "Aug",
-                        9 => "Sep",
-                        10 => "Oct",
-                        11 => "Nov",
-                        12 => "Dec",
-                        _ => return None,
-                    };
-
-                    return Some(format!("{} {}", month_name, year));
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Try to extract manufacturing date from serial numbers
-    fn extract_date_from_serial(serial: &str) -> Option<String> {
-        // Some manufacturers encode date in serial numbers
-        // This is a simplified implementation - real-world would need
-        // manufacturer-specific decoding
-
-        // Look for 4-digit year patterns (20XX)
-        for i in 0..serial.len().saturating_sub(3) {
-            let substring = &serial[i..i + 4];
-            if let Ok(year) = substring.parse::<u32>() {
-                if year >= 2000 && year <= 2030 {
-                    return Some(year.to_string());
-                }
-            }
-        }
-
-        // Look for 2-digit year patterns (1X for 201X)
-        for i in 0..serial.len().saturating_sub(1) {
-            let substring = &serial[i..i + 2];
-            if let Ok(year_suffix) = substring.parse::<u32>() {
-                if year_suffix >= 10 && year_suffix <= 30 {
-                    return Some(format!("{}", 2000 + year_suffix));
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Try to get manufacturing date using dmidecode (requires root)
-    fn get_date_from_dmidecode() -> Option<String> {
-        Command::new("dmidecode")
-            .args(&["-t", "system"])
+        // sudo owns authentication. Never capture or handle the password.
+        match Command::new("sudo")
+            .args(["--", "dmidecode", "-s", "baseboard-serial-number"])
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
             .output()
-            .ok()
-            .and_then(|output| {
-                let output_str = String::from_utf8_lossy(&output.stdout);
-                for line in output_str.lines() {
-                    let line = line.trim();
-                    if line.starts_with("Serial Number:") || line.starts_with("Version:") {
-                        if let Some(value) = line.split(':').nth(1) {
-                            let value = value.trim();
-                            if let Some(date) = Self::extract_date_from_serial(value) {
-                                return Some(date);
-                            }
-                        }
-                    }
-                }
-                None
-            })
+        {
+            Ok(output) if output.status.success() => {
+                clean_serial(&String::from_utf8_lossy(&output.stdout))
+                    .unwrap_or_else(|| "Unavailable (board serial not provided)".into())
+            }
+            Ok(_) => {
+                "Unavailable (sudo lookup failed; check permissions and dmidecode installation)"
+                    .into()
+            }
+            Err(_) => "Unavailable (cannot run sudo; install sudo and dmidecode)".into(),
+        }
     }
 
     /// Get system manufacturer from DMI
@@ -285,5 +166,62 @@ impl LinuxHardware {
             .ok()
             .map(|content| content.trim().to_string())
             .filter(|content| !content.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manufacture_date_does_not_guess_from_bios_or_serial() {
+        assert_eq!(
+            <LinuxHardware as PlatformSpecificHardware>::manufactured_date(),
+            "Unavailable (no verified device manufacture date source)"
+        );
+    }
+
+    #[test]
+    fn uses_board_serial_without_elevation() {
+        assert_eq!(
+            LinuxHardware::resolve_board_serial(Ok(" BOARD-TEST\n".into()), || {
+                panic!("readable board serial must not request sudo")
+            }),
+            "BOARD-TEST"
+        );
+    }
+
+    #[test]
+    fn requests_privileged_lookup_only_for_permission_denied() {
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            LinuxHardware::resolve_board_serial(Err(error), || "BOARD-TEST".into()),
+            "BOARD-TEST"
+        );
+    }
+
+    #[test]
+    fn preserves_permission_denied_when_consent_is_declined() {
+        let error = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            LinuxHardware::resolve_board_serial(Err(error), || {
+                "Unavailable (permission denied)".into()
+            }),
+            "Unavailable (permission denied)"
+        );
+    }
+
+    #[test]
+    fn unavailable_board_serial_does_not_request_elevation() {
+        for result in [
+            Ok("To be filled by O.E.M.".into()),
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+            Err(io::Error::from(io::ErrorKind::InvalidData)),
+        ] {
+            let value = LinuxHardware::resolve_board_serial(result, || {
+                panic!("only permission denied may request sudo")
+            });
+            assert!(value.starts_with("Unavailable ("));
+        }
     }
 }

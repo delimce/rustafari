@@ -123,6 +123,11 @@ pub trait PlatformSpecificHardware {
     /// Get system manufacturing date (platform-specific implementation)
     fn manufactured_date() -> String;
 
+    /// Firmware release date, never the device manufacturing date.
+    fn bios_date() -> Option<String> {
+        None
+    }
+
     /// Get system manufacturer name (platform-specific implementation)
     fn system_manufacturer() -> String;
 
